@@ -63,6 +63,7 @@ Deno.serve(async (req: Request) => {
     if (payment.status === "canceled" || notification.event === "payment.canceled") {
       if (order.status === "pending") {
         await admin.from("payment_orders").update({ status: "canceled" }).eq("id", orderId);
+        await admin.from("trial_redemptions").delete().eq("order_id", orderId).eq("status", "pending");
       }
       return json({ ok: true, canceled: true });
     }
