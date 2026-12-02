@@ -25,6 +25,7 @@ const PLANS = {
   month: { amount: 199, months: 1, label: "1 месяц" },
   half: { amount: 999, months: 6, label: "6 месяцев" },
   year: { amount: 1799, months: 12, label: "12 месяцев" },
+  trial: { amount: 1, months: 0, days: 1, label: "Пробный Pro — 1 день" },
 } as const;
 
 Deno.serve(async (req: Request) => {
@@ -60,6 +61,48 @@ Deno.serve(async (req: Request) => {
     const admin = createClient(supabaseUrl, serviceKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
+    if (body.period === "trial") {
+      const { data: existingTrial, error: trialReadError } = await admin
+        .from("trial_redemptions").select("user_id,status").eq("user_id", userData.user.id).maybeSingle();
+      if (trialReadError) return json({ error: "Не удалось проверить доступность пробного периода." }, 500);
+      if (existingTrial) return json({ error: "Пробный период уже использован или оформляется. Он доступен один раз." }, 409);
+      const trialOrderId = crypto.randomUUID();
+      const trialIdempotence = crypto.randomUUID();
+      const { error: trialInsertError } = await admin.from("payment_orders").insert({
+        id: trialOrderId, user_id: userData.user.id, provider: "yookassa", plan: "pro",
+        period_key: "trial", period_months: 0, period_days: 1, amount_rub: 1,
+        currency: "RUB", status: "pending", idempotence_key: trialIdempotence,
+      });
+      if (trialInsertError) return json({ error: "Не удалось создать заказ пробного периода." }, 500);
+      const { error: reserveError } = await admin.from("trial_redemptions").insert({
+        user_id: userData.user.id, order_id: trialOrderId, status: "pending",
+      });
+      if (reserveError) {
+        await admin.from("payment_orders").update({status:"canceled"}).eq("id",trialOrderId);
+        return json({ error: "Пробный период уже оформлялся. Один аккаунт — одна попытка." }, 409);
+      }
+      const trialPaymentResponse = await fetch("https://api.yookassa.ru/v3/payments", {
+        method: "POST",
+        headers: { "Authorization": "Basic " + btoa(shopId + ":" + yookassaSecret), "Idempotence-Key": trialIdempotence, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: { value: "1.00", currency: "RUB" }, capture: true,
+          confirmation: { type: "redirect", return_url: "https://simlegacy.ru/?payment=return" },
+          description: "SimLegacy Pro — пробный доступ на 1 день",
+          metadata: { order_id: trialOrderId, user_id: userData.user.id, period_key: "trial" },
+        }),
+      });
+      const trialPayment = await trialPaymentResponse.json().catch(() => ({}));
+      if (!trialPaymentResponse.ok || !trialPayment.id || !trialPayment.confirmation?.confirmation_url) {
+        await admin.from("trial_redemptions").delete().eq("user_id", userData.user.id).eq("order_id", trialOrderId);
+        await admin.from("payment_orders").update({status:"canceled"}).eq("id",trialOrderId);
+        return json({ error: "ЮKassa не смогла создать платёж пробного периода." }, 502);
+      }
+      await admin.from("payment_orders").update({
+        provider_payment_id: trialPayment.id, confirmation_url: trialPayment.confirmation.confirmation_url,
+      }).eq("id", trialOrderId);
+      return json({ confirmation_url: trialPayment.confirmation.confirmation_url, order_id: trialOrderId });
+    }
+
     const orderId = crypto.randomUUID();
     const idempotenceKey = crypto.randomUUID();
     const { error: insertError } = await admin.from("payment_orders").insert({
@@ -69,6 +112,7 @@ Deno.serve(async (req: Request) => {
       plan: "pro",
       period_key: body.period,
       period_months: plan.months,
+      period_days: 0,
       amount_rub: plan.amount,
       currency: "RUB",
       status: "pending",
