@@ -1,0 +1,7 @@
+project_id = "swxfdqnslmmkswwxpnji"
+
+[functions.yookassa-create-payment]
+verify_jwt = true
+
+[functions.yookassa-webhook]
+verify_jwt = false
